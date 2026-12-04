@@ -1,0 +1,515 @@
+import { Decimal } from 'decimal.js';
+import type { DatabaseSync } from 'node:sqlite';
+import { GoogleGenAI } from '@google/genai';
+import {
+  calculateEmergencyCoverage,
+  calculateHealthScore,
+  calculateNetWorth,
+  calculateSafeToSpend,
+  calculateSavingsSummary,
+  formatINR,
+  toDecimal,
+} from '../shared/finance.js';
+import type { Asset, Bill, Budget, EmergencyFund, Goal, Liability, Loan, Transaction } from '../shared/types.js';
+
+export function getUserFinancialContext(db: DatabaseSync, userId: string) {
+  const transactions = db
+    .prepare(
+      `SELECT t.*, c.category_name
+       FROM transactions t
+       LEFT JOIN categories c ON t.category_id = c.category_id
+       WHERE t.user_id = ? AND t.is_deleted = 0
+       ORDER BY t.transaction_date DESC, t.created_at DESC`
+    )
+    .all(userId) as unknown as Transaction[];
+
+  const budgets = db
+    .prepare(
+      `SELECT b.*, c.category_name
+       FROM budgets b
+       LEFT JOIN categories c ON b.category_id = c.category_id
+       WHERE b.user_id = ?`
+    )
+    .all(userId) as unknown as Budget[];
+
+  const goals = db
+    .prepare('SELECT * FROM goals WHERE user_id = ? ORDER BY created_at DESC')
+    .all(userId) as unknown as Goal[];
+
+  const bills = db
+    .prepare('SELECT * FROM bills WHERE user_id = ? ORDER BY due_date ASC')
+    .all(userId) as unknown as Bill[];
+
+  const loans = db
+    .prepare('SELECT * FROM loans WHERE user_id = ? ORDER BY start_date DESC')
+    .all(userId) as unknown as Loan[];
+
+  const assets = db.prepare('SELECT * FROM assets WHERE user_id = ?').all(userId) as unknown as Asset[];
+  const liabilities = db
+    .prepare('SELECT * FROM liabilities WHERE user_id = ?')
+    .all(userId) as unknown as Liability[];
+
+  const emergencyFund = db
+    .prepare('SELECT * FROM emergency_funds WHERE user_id = ?')
+    .get(userId) as unknown as EmergencyFund | undefined;
+
+  return {
+    transactions,
+    budgets,
+    goals,
+    bills,
+    loans,
+    assets,
+    liabilities,
+    emergencyFund: emergencyFund ?? null,
+  };
+}
+
+export function generateBehaviourAndPredictions(db: DatabaseSync, userId: string) {
+  const ctx = getUserFinancialContext(db, userId);
+  const activeTx = ctx.transactions.filter((t) => !t.is_deleted);
+
+  // Group by YYYY-MM
+  const monthlyMap = new Map<string, { income: Decimal; expenses: Decimal; essential: Decimal }>();
+  for (const tx of activeTx) {
+    const month = tx.transaction_date.slice(0, 7);
+    if (!monthlyMap.has(month)) {
+      monthlyMap.set(month, {
+        income: new Decimal(0),
+        expenses: new Decimal(0),
+        essential: new Decimal(0),
+      });
+    }
+    const bucket = monthlyMap.get(month)!;
+    if (tx.transaction_type === 'Income') {
+      bucket.income = bucket.income.plus(toDecimal(tx.amount));
+    } else if (tx.transaction_type === 'Expense') {
+      bucket.expenses = bucket.expenses.plus(toDecimal(tx.amount));
+      if (['Food', 'Rent', 'Bills', 'Medical', 'Education', 'EMI', 'Groceries & Household'].includes(tx.category_name || '')) {
+        bucket.essential = bucket.essential.plus(toDecimal(tx.amount));
+      }
+    } else if (tx.transaction_type === 'Refund') {
+      bucket.expenses = Decimal.max(new Decimal(0), bucket.expenses.minus(toDecimal(tx.amount)));
+    }
+  }
+
+  const months = Array.from(monthlyMap.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const summary = calculateSavingsSummary(activeTx);
+
+  // BEHAV-01: Descriptive behaviour label (never a credit rating or clinical diagnosis)
+  let behaviourLabel = 'Getting Started';
+  let behaviourInsight = 'Record more transactions to observe your spending and saving patterns.';
+  if (activeTx.length >= 3) {
+    const rate = summary.savingsRate ?? 0;
+    const impulseCats = activeTx.filter(
+      (t) => t.transaction_type === 'Expense' && ['Shopping', 'Entertainment'].includes(t.category_name || '')
+    );
+    const impulseSpend = impulseCats.reduce((s, t) => s.plus(toDecimal(t.amount)), new Decimal(0));
+    const totalExp = toDecimal(summary.expenses);
+    const impulseRatio = totalExp.gt(0) ? impulseSpend.div(totalExp).times(100).toNumber() : 0;
+
+    if (rate >= 25 && ctx.goals.length > 0) {
+      behaviourLabel = 'Goal-Oriented Saver';
+      behaviourInsight = `You save ${rate}% of your recorded income while actively funding ${ctx.goals.length} goal(s).`;
+    } else if (rate >= 15) {
+      behaviourLabel = 'Consistent Saver';
+      behaviourInsight = `Your positive savings rate (${rate}%) reflects steady balance between earnings and spending.`;
+    } else if (impulseRatio > 35) {
+      behaviourLabel = 'Impulse Spender';
+      behaviourInsight = `Discretionary categories (Shopping & Entertainment) make up ${impulseRatio.toFixed(1)}% of expenses.`;
+    } else if (ctx.budgets.length > 0) {
+      behaviourLabel = 'Planned Spender';
+      behaviourInsight = `You track ${ctx.budgets.length} category budget(s) to guide monthly spending.`;
+    } else {
+      behaviourLabel = 'Irregular Spender';
+      behaviourInsight = 'Spending varies across periods; setting category budgets can smooth monthly cash flow.';
+    }
+  }
+
+  // PRED-01: Income Prediction (avoids predicting if < 2 months of income)
+  const incomeMonths = months.filter(([, m]) => m.income.gt(0));
+  let incomePrediction: {
+    status: 'available' | 'insufficient_data';
+    predictedNextMonth: string | null;
+    confidence: 'high' | 'medium' | 'low' | null;
+    assumptions: string[];
+  };
+
+  if (incomeMonths.length < 2) {
+    incomePrediction = {
+      status: 'insufficient_data',
+      predictedNextMonth: null,
+      confidence: null,
+      assumptions: [
+        'At least 2 distinct months of confirmed income transactions are needed before estimating future income.',
+      ],
+    };
+  } else {
+    const values = incomeMonths.map(([, m]) => m.income);
+    const avg = values.reduce((s, v) => s.plus(v), new Decimal(0)).div(values.length);
+    const maxDev = values.reduce((mx, v) => Decimal.max(mx, v.minus(avg).abs()), new Decimal(0));
+    const variability = avg.gt(0) ? maxDev.div(avg).toNumber() : 1;
+    const confidence = variability < 0.1 ? 'high' : variability < 0.35 ? 'medium' : 'low';
+    incomePrediction = {
+      status: 'available',
+      predictedNextMonth: avg.toFixed(2),
+      confidence,
+      assumptions: [
+        `Based on historical average across ${incomeMonths.length} month(s) of recorded earned income (excluding transfers & loans).`,
+        confidence === 'low'
+          ? 'High month-to-month variability detected (irregular/freelance/entrepreneur pattern); treat as an indicative range.'
+          : 'Assumes similar pay cadence next month.',
+      ],
+    };
+  }
+
+  // LIFE-01: Lifestyle Inflation Detection
+  let lifestyleInflation: {
+    status: 'available' | 'insufficient_data';
+    incomeGrowthPct: number | null;
+    expenseGrowthPct: number | null;
+    detected: boolean;
+    insight: string;
+  } = {
+    status: 'insufficient_data',
+    incomeGrowthPct: null,
+    expenseGrowthPct: null,
+    detected: false,
+    insight: 'At least 2 months of income and expense records are required to compare growth rates.',
+  };
+
+  if (months.length >= 2) {
+    const prev = months[months.length - 2][1];
+    const curr = months[months.length - 1][1];
+    if (prev.income.gt(0) && prev.expenses.gt(0)) {
+      const incGrowth = Number(curr.income.minus(prev.income).div(prev.income).times(100).toFixed(1));
+      const expGrowth = Number(curr.expenses.minus(prev.expenses).div(prev.expenses).times(100).toFixed(1));
+      const detected = expGrowth > incGrowth && expGrowth > 10;
+      lifestyleInflation = {
+        status: 'available',
+        incomeGrowthPct: incGrowth,
+        expenseGrowthPct: expGrowth,
+        detected,
+        insight: detected
+          ? `Expenses grew ${expGrowth}% vs income growth of ${incGrowth}% in the latest month — possible lifestyle inflation.`
+          : `Expense change (${expGrowth}%) remains aligned with income change (${incGrowth}%).`,
+      };
+    }
+  }
+
+  // SURV-01: Average Monthly Essential Expenses
+  const essentialMonths = months.filter(([, m]) => m.essential.gt(0));
+  const avgMonthlyEssential =
+    essentialMonths.length > 0
+      ? essentialMonths
+        .reduce((s, [, m]) => s.plus(m.essential), new Decimal(0))
+        .div(essentialMonths.length)
+        .toFixed(2)
+      : '0.00';
+
+  const survival = calculateEmergencyCoverage(ctx.emergencyFund, avgMonthlyEssential);
+
+  return {
+    behaviour: {
+      label: behaviourLabel,
+      insight: behaviourInsight,
+      disclaimer: 'Descriptive behavioural summary only — not a credit score or psychological diagnosis.',
+    },
+    incomePrediction,
+    lifestyleInflation,
+    survival: {
+      ...survival,
+      avgMonthlyEssential,
+    },
+  };
+}
+
+export function runWhatIfSimulation(
+  db: DatabaseSync,
+  userId: string,
+  scenario: {
+    scenarioType:
+    | 'Salary Increase'
+    | 'Job Loss'
+    | 'Marriage'
+    | 'Relocation'
+    | 'Business Creation'
+    | 'Vehicle Purchase'
+    | 'House Purchase'
+    | 'Education Loan';
+    monthlyIncomeDelta: string;
+    monthlyExpenseDelta: string;
+    oneTimeCost: string;
+    newLoanPrincipal: string;
+    newLoanMonthlyEmi: string;
+    monthsHorizon: number;
+  }
+) {
+  const ctx = getUserFinancialContext(db, userId);
+  const baseline = calculateSavingsSummary(ctx.transactions);
+  const netWorth = calculateNetWorth(ctx.assets, ctx.liabilities);
+
+  const baseIncome = toDecimal(baseline.income);
+  const baseExpenses = toDecimal(baseline.expenses);
+  const simIncome = Decimal.max(new Decimal(0), baseIncome.plus(toDecimal(scenario.monthlyIncomeDelta)));
+  const simExpenses = Decimal.max(
+    new Decimal(0),
+    baseExpenses.plus(toDecimal(scenario.monthlyExpenseDelta)).plus(toDecimal(scenario.newLoanMonthlyEmi))
+  );
+
+  const simMonthlySavings = simIncome.minus(simExpenses);
+  const horizon = Math.max(1, Math.min(60, scenario.monthsHorizon || 12));
+  const projectedSavingsImpact = simMonthlySavings.times(horizon).minus(toDecimal(scenario.oneTimeCost));
+  const projectedNetWorth = toDecimal(netWorth.netWorth)
+    .plus(projectedSavingsImpact)
+    .minus(toDecimal(scenario.newLoanPrincipal));
+
+  return {
+    isSimulation: true,
+    note: 'Simulation only — your actual financial records have NOT been modified.',
+    scenarioType: scenario.scenarioType,
+    horizonMonths: horizon,
+    baseline: {
+      monthlyIncome: baseIncome.toFixed(2),
+      monthlyExpenses: baseExpenses.toFixed(2),
+      monthlyNetSavings: baseline.netSavings,
+      netWorth: netWorth.netWorth,
+    },
+    simulated: {
+      monthlyIncome: simIncome.toFixed(2),
+      monthlyExpenses: simExpenses.toFixed(2),
+      monthlyNetSavings: simMonthlySavings.toFixed(2),
+      projectedNetWorthAfterHorizon: projectedNetWorth.toFixed(2),
+    },
+  };
+}
+
+export async function answerFinorabotQuestion(
+  db: DatabaseSync,
+  userId: string,
+  question: string
+): Promise<{
+  answer: string;
+  mode: 'live_ai' | 'local_deterministic';
+  verifiedFacts: Array<{ label: string; value: string }>;
+}> {
+  const ctx = getUserFinancialContext(db, userId);
+  const savings = calculateSavingsSummary(ctx.transactions);
+  const netWorth = calculateNetWorth(ctx.assets, ctx.liabilities);
+  const safe = calculateSafeToSpend({
+    liquidAssets: ctx.assets,
+    bills: ctx.bills,
+    loans: ctx.loans,
+    budgets: ctx.budgets,
+    transactions: ctx.transactions,
+    plannedSavingsMonthly: '10000',
+  });
+  const analytics = generateBehaviourAndPredictions(db, userId);
+  const health = calculateHealthScore({
+    transactions: ctx.transactions,
+    budgets: ctx.budgets,
+    emergencyFund: ctx.emergencyFund,
+    goals: ctx.goals,
+    loans: ctx.loans,
+    avgMonthlyEssential: analytics.survival.avgMonthlyEssential,
+  });
+
+  // Top spending categories
+  const catSpend = new Map<string, Decimal>();
+  for (const t of ctx.transactions) {
+    if (!t.is_deleted && t.transaction_type === 'Expense') {
+      const cat = t.category_name || 'Other';
+      catSpend.set(cat, (catSpend.get(cat) || new Decimal(0)).plus(toDecimal(t.amount)));
+    }
+  }
+  const topCats = Array.from(catSpend.entries())
+    .sort((a, b) => b[1].comparedTo(a[1]))
+    .slice(0, 3);
+
+  const unpaidBills = ctx.bills.filter((b) => b.status !== 'Paid');
+  const verifiedFacts = [
+    { label: 'Verified Earned Income', value: formatINR(savings.income) },
+    { label: 'Verified Net Expenses', value: formatINR(savings.expenses) },
+    { label: 'Safe-to-Spend', value: formatINR(safe.safeToSpend) },
+    { label: 'Net Worth', value: formatINR(netWorth.netWorth) },
+  ];
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (apiKey && process.env.NODE_ENV !== 'test') {
+    const contextSummary = [
+      `Earned Income: ${formatINR(savings.income)}`,
+      `Net Expenses: ${formatINR(savings.expenses)}`,
+      `Net Savings: ${formatINR(savings.netSavings)} (Savings Rate: ${savings.savingsRate}%)`,
+      `Safe-to-Spend: ${formatINR(safe.safeToSpend)}`,
+      `Net Worth: ${formatINR(netWorth.netWorth)}`,
+      `Health Score: ${health.score}/100`,
+      `Unpaid Bills: ${unpaidBills.length}`,
+      `Top Categories: ${topCats.map(([c, amt]) => `${c}: ${formatINR(amt)}`).join(', ') || 'None'}`,
+    ].join('\n');
+
+    const prompt = `You are FINORABOT, a helpful Indian personal finance assistant.
+Use ONLY the verified financial metrics below (do not invent numbers). Keep your answer concise, practical, and in INR (₹).
+
+Verified Financial Summary:
+${contextSummary}
+
+User Question: ${question}`;
+
+    const ai = new GoogleGenAI({ apiKey });
+    for (const model of ['gemini-3.5-flash-lite']) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+        });
+        const text = response.text?.trim();
+        if (text) {
+          return { answer: text, mode: 'live_ai', verifiedFacts };
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('API_KEY_INVALID') || msg.includes('401') || msg.includes('403')) {
+          console.warn('[FINORABOT] Gemini API key invalid or unauthorized; falling back to local mode.');
+          break;
+        }
+        if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+          console.warn('[FINORABOT] Gemini rate limit reached; falling back to local mode.');
+          break;
+        }
+        console.warn(`[FINORABOT] Model ${model} unavailable (${msg.slice(0, 80)}); trying fallback.`);
+      }
+    }
+  }
+
+  const q = question.toLowerCase();
+  const lines: string[] = [];
+
+  if (q.includes('spend') || q.includes('expense') || q.includes('category')) {
+    lines.push(
+      `Based on your verified transaction records, your net consumption expenses total **${formatINR(savings.expenses)}** against earned income of **${formatINR(savings.income)}**.`
+    );
+    if (topCats.length > 0) {
+      lines.push(
+        `Top spending categories: ${topCats.map(([c, v]) => `${c} (${formatINR(v)})`).join(', ')}.`
+      );
+    }
+  } else if (q.includes('bill') || q.includes('due') || q.includes('upcoming')) {
+    if (unpaidBills.length === 0) {
+      lines.push('You currently have no unpaid upcoming bills recorded.');
+    } else {
+      const totalDue = unpaidBills.reduce((s, b) => s.plus(toDecimal(b.amount)), new Decimal(0));
+      lines.push(
+        `You have **${unpaidBills.length} unpaid bill(s)** totalling **${formatINR(totalDue)}**: ${unpaidBills
+          .slice(0, 4)
+          .map((b) => `${b.bill_name} (${formatINR(b.amount)} due ${b.due_date})`)
+          .join('; ')}.`
+      );
+    }
+  } else if (q.includes('goal') || q.includes('save') || q.includes('saving')) {
+    lines.push(
+      `Your net savings is **${formatINR(savings.netSavings)}**${savings.savingsRate !== null ? ` (${savings.savingsRate}% savings rate)` : ''
+      }.`
+    );
+    if (ctx.goals.length > 0) {
+      lines.push(
+        `Active goals: ${ctx.goals
+          .slice(0, 3)
+          .map((g) => `${g.goal_name}: ${formatINR(g.saved_amount)} / ${formatINR(g.target_amount)}`)
+          .join('; ')}.`
+      );
+    }
+    lines.push(
+      `Safe-to-Spend after obligations is **${formatINR(safe.safeToSpend)}** — allocating a portion toward high-priority goals or your Emergency Fund is recommended.`
+    );
+  } else if (q.includes('score') || q.includes('health')) {
+    lines.push(
+      health.score !== null
+        ? `Your FINORA Financial Health Score is **${health.score}/100**. (${health.disclaimer})`
+        : health.disclaimer
+    );
+  } else if (q.includes('safe') || q.includes('afford') || q.includes('budget')) {
+    lines.push(
+      `Your deterministic Safe-to-Spend is **${formatINR(safe.safeToSpend)}** (Liquid Funds ${formatINR(
+        safe.availableFunds
+      )} minus Bills ${formatINR(safe.upcomingBills)}, Essential Budgets ${formatINR(
+        safe.remainingEssentialExpenses
+      )}, EMIs ${formatINR(safe.plannedEmiCommitments)}, Planned Savings ${formatINR(
+        safe.plannedSavingsContributions
+      )}).`
+    );
+  } else {
+    lines.push(
+      `Here is your verified financial snapshot: Earned Income **${formatINR(
+        savings.income
+      )}**, Net Expenses **${formatINR(savings.expenses)}**, Safe-to-Spend **${formatINR(
+        safe.safeToSpend
+      )}**, and Net Worth **${formatINR(netWorth.netWorth)}**.`
+    );
+    if (unpaidBills.length > 0) {
+      lines.push(`You also have ${unpaidBills.length} unpaid bill(s) coming up.`);
+    }
+  }
+
+  lines.push(
+    `\n_Note: Figures above are computed deterministically from your authorised FINORA records; recommendations are AI-assisted guidance (
+    uristic mode)._`
+  );
+
+  return {
+    answer: lines.join('\n\n'),
+    mode: 'local_deterministic',
+    verifiedFacts,
+  };
+}
+
+export function extractReceiptOcrSimulated(fileName: string, fileSize: number): {
+  isSimulatedOcr: boolean;
+  merchantName: string;
+  amount: string;
+  date: string;
+  suggestedCategoryId: string;
+  taxAmount: string;
+  items: string[];
+  notice: string;
+} {
+  const lower = fileName.toLowerCase();
+  const today = new Date().toISOString().slice(0, 10);
+
+  let merchantName = 'Local Retail Merchant';
+  let amount = '645.00';
+  let suggestedCategoryId = 'cat-food';
+  let items = ['Groceries & Essentials', 'GST (5%)'];
+
+  if (lower.includes('swiggy') || lower.includes('zomato') || lower.includes('food')) {
+    merchantName = 'Swiggy Food Delivery';
+    amount = '428.50';
+    suggestedCategoryId = 'cat-food';
+    items = ['Masala Dosa Combo x2', 'Delivery & Packaging', 'CGST/SGST'];
+  } else if (lower.includes('apollo') || lower.includes('med') || lower.includes('pharm')) {
+    merchantName = 'Apollo Pharmacy';
+    amount = '890.00';
+    suggestedCategoryId = 'cat-medical';
+    items = ['Prescription Medicines', 'Wellness Supplements'];
+  } else if (lower.includes('uber') || lower.includes('fuel') || lower.includes('travel')) {
+    merchantName = 'Uber India Trip';
+    amount = '312.00';
+    suggestedCategoryId = 'cat-travel';
+    items = ['Airport / City Ride', 'Toll & GST'];
+  } else if (lower.includes('amazon') || lower.includes('shop')) {
+    merchantName = 'Amazon India';
+    amount = '1499.00';
+    suggestedCategoryId = 'cat-shopping';
+    items = ['Electronics Accessory'];
+  }
+
+  return {
+    isSimulatedOcr: true,
+    merchantName,
+    amount,
+    date: today,
+    suggestedCategoryId,
+    taxAmount: new Decimal(amount).times(0.05).toFixed(2),
+    items,
+    notice: `Simulated OCR extraction (file ${fileName}, ${fileSize} bytes). No external OCR API key is configured — please verify and edit details before saving.`,
+  };
+}

@@ -1,0 +1,119 @@
+                      ?'bg-[#EDE9FE] border-[#6D28D9] text-[#6D28D9]'
+                      : darkMode
+  ? 'border-slate-600 text-slate-400'
+  : 'border-slate-200 text-slate-500'
+                  }`}
+                >
+                  {code.toUpperCase()}
+                </button>
+              ))}
+            </div>
+
+            <button
+              onClick={handleLogout}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition"
+            >
+              <LogOut className="w-4 h-4" />
+              {t(language, 'logout')}
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main
+        className={`flex - 1 p - 4 sm: p - 6 lg: p - 8 max - w - 7xl w - full mx - auto pb - 24 lg: pb - 8 ${ darkMode ? 'text-slate-100' : '' } `}
+      >
+        {activeTab === 'dashboard' && (
+          <DashboardView profile={profile} language={language} onNavigate={setActiveTab} />
+        )}
+        {activeTab === 'transactions' && <TransactionsView />}
+        {activeTab === 'statements' && <StatementsSortView />}
+        {activeTab === 'planning' && <PlanningView />}
+        {activeTab === 'payments' && <PaymentsView />}
+        {activeTab === 'wealth' && <WealthHouseholdView mode="wealth" />}
+        {activeTab === 'household' && <WealthHouseholdView mode="household" />}
+        {activeTab === 'insights' && <InsightsAiView onNavigate={setActiveTab} />}
+        {activeTab === 'tools' && <ToolsVaultView />}
+        {(activeTab === 'reports' || activeTab === 'settings') && (
+          <ReportsSettingsView
+            mode={activeTab as 'reports' | 'settings'}
+            profile={profile}
+            language={language}
+            onProfileUpdated={fetchProfile}
+            onLoggedOut={() => {
+              setAuthenticated(false);
+              setProfile(null);
+            }}
+          />
+        )}
+      </main>
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav className={`lg:hidden fixed bottom - 0 inset - x - 0 z - 20 border - t flex ${ darkMode ? 'bg-[#1E293B] border-slate-700' : 'bg-white border-slate-200' } `}>
+        {bottomNavItems.map((item) => {
+          const isMore = item.id === 'more';
+          const isActive = isMore ? mobileMoreOpen : activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => {
+                if (isMore) {
+                  setMobileMoreOpen(!mobileMoreOpen);
+                  setMobileMenuOpen(false);
+                } else {
+                  setActiveTab(item.id);
+                  setMobileMoreOpen(false);
+                }
+              }}
+              className={`flex - 1 flex flex - col items - center justify - center py - 2 gap - 0.5 text - [10px] font - semibold transition ${
+  isActive
+    ? 'text-[#6D28D9]'
+    : darkMode
+      ? 'text-slate-400'
+      : 'text-slate-500'
+} `}
+              aria-label={item.label}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Mobile "More" drawer — shows remaining nav items */}
+      {mobileMoreOpen && (
+        <div
+          className={`lg:hidden fixed bottom - 16 inset - x - 0 z - 20 border - t shadow - 2xl grid grid - cols - 3 gap - 2 p - 4 ${
+  darkMode ? 'bg-[#1E293B] border-slate-700' : 'bg-white border-slate-200'
+} `}
+        >
+          {navItems
+            .filter((n) => !['dashboard', 'transactions', 'planning', 'payments'].includes(n.id))
+            .map((item) => (
+              <button
+                key={item.id}
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setMobileMoreOpen(false);
+                }}
+                className={`flex flex - col items - center justify - center gap - 1 py - 3 px - 2 rounded - xl text - [11px] font - semibold transition ${
+  activeTab === item.id
+    ? 'bg-[#6D28D9] text-white'
+    : darkMode
+      ? 'text-slate-300 hover:bg-[#6D28D9]/20'
+      : 'text-slate-600 hover:bg-[#EDE9FE]/50'
+} `}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

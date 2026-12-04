@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+:root {
+  --finora-purple: #6D28D9;
+  --finora-purple-dark: #5B21B6;
+  --finora-lavender: #EDE9FE;
+  --finora-teal: #0D9488;
+  --finora-navy: #0F172A;
+  --finora-bg: #FFFFFF;
+  --finora-surface: #F8FAFC;
+}
+
+body {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: var(--finora-navy);
+}
+
+.finora-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 1rem;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.finora-dark {
+  background-color: #0f172a;
+  color: #f8fafc;
+}
+
+.finora-dark .finora-card {
+  background: #1e293b;
+  border-color: #334155;
+  color: #f8fafc;
+}
+
+.finora-dark aside,
+.finora-dark header,
+.finora-dark .mobile-bottom-nav {
+  background-color: #1e293b;
+  border-color: #334155;
+  color: #f8fafc;
+}
+
+.finora-dark input,
+.finora-dark select {
+  background-color: #0f172a;
+  border-color: #334155;
+  color: #f8fafc;
+}
